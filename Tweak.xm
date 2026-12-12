@@ -4,124 +4,78 @@
 #import <substrate.h>
 
 /*
- * QSNNoAd v1.3 - 汽水音乐去广告（低特征版）
+ * QSNNoAd v1.4 - 先拆拦截页，再谈去广告
  *
- * v1.2 触发了风控页「当前版本不安全」，反推结论：
- *   动态扫描确实命中并替换了真实广告类，但 MSHookMessageEx + imp_implementationWithBlock
- *   会把 Method 的 IMP 指针指向本 dylib 里的 block。
- *   RASP 只要 dladdr(IMP) 或对比原始 IMP，就知道该方法被劫持 -> 风控。
+ * v1.3 实测：found=0 hooked=0，拦截页照旧在启动瞬间出现。
+ * 这个顺序说明：广告 SDK 根本没被初始化，因为在它之前 App 就被 RASP 拦住了。
+ * 所以「找 showAdFromRootViewController」这条路在当前版本上永远命中 0。
  *
- * v1.3 的改法：
- *   1) 不做 Method IMP 指针替换，改为对「原 IMP 的机器码」做 inline hook
- *      (MSHookFunction)。Method 的 IMP 指针保持不变，仍指向原镜像地址，
- *      dladdr / IMP 比对都通过。
- *   2) 扫描只做一次，且延迟到首次进入前台 6 秒后。v1.2 扫了 4 次、每次都
- *      对所有类调 class_getInstanceMethod（8 万次），这是典型「类枚举」特征。
- *   3) 先按类名过滤，只对名字里带 ad/Ad 的类做 method 探测，调用量降到几百次。
- *   4) 移除 UIApplication sendEvent: hook（高频核心方法，白给特征，且无用）。
- *   5) 报告不再用 UIAlertController，改为自绘半透明 UILabel 浮层，30 秒自动消失，
- *      点一下可关闭。避免 alert 层级被检测，也不再阻塞 App 操作。
- *   6) 移除全部静态 %hook：%hook 底层同样会改 IMP 指针，与 v1.3 目标冲突。
+ * 拦截页的落点（Android 侧公开逆向已定位，iOS 为同一套 Luna 业务框架）：
+ *   com.luna.biz.main.init.blockpackage.PackageBlockDelegate
+ *   方法 isBlock(Boolean)  ->  插 return-void 即不再弹「当前版本不安全」
+ * iOS 侧对应类名应是 Luna 前缀下的 PackageBlock / BlockPackage 一族。
+ *
+ * v1.4 只做两件事，不碰广告：
+ *   1) 扫类名含 Block / Guard / Risk / Safe / Tamper / Integrity / Jail / Verify / Detect 的类，
+ *      把 isBlock 及 isBlock: 一族全部改成 返回 NO / 空实现。
+ *   2) 拦 presentViewController:，凡是类名含 Block / Unsafe / Security 的 VC 直接不呈现。
+ *      这一条是兜底：即便判定逻辑换了入口，页面也弹不出来。
+ *   3) 把命中的类名 + 方法名打到浮层里 —— 这就是下一步要的真机类名清单。
+ *
+ * 依然不做：dyld 镜像表 hook、sysctl hook、open/access/fopen hook、广告类 IMP 替换。
  */
 
-static id QSNDelegate(id ad) {
-    if (!ad) return nil;
-    if (![ad respondsToSelector:@selector(delegate)]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(ad, @selector(delegate));
-}
+static NSMutableString *gRep = nil;
+static int gKilled = 0;
+static int gPresent = 0;
 
-static void QSNCall1(id t, SEL s, id a1) {
-    if (t && [t respondsToSelector:s])
-        ((void (*)(id, SEL, id))objc_msgSend)(t, s, a1);
-}
-
-static void QSNCall2(id t, SEL s, id a1, id a2) {
-    if (t && [t respondsToSelector:s])
-        ((void (*)(id, SEL, id, id))objc_msgSend)(t, s, a1, a2);
-}
-
-static void QSNCall2B(id t, SEL s, id a1, BOOL b) {
-    if (t && [t respondsToSelector:s])
-        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(t, s, a1, b);
-}
-
-/* 一次投放被秒过：激励链路 + 关闭回调全发，谁响应就发谁 */
-static void QSNBypass(id self) {
-    id d = QSNDelegate(self);
-    if (!d) return;
-    // 激励
-    QSNCall1(d, @selector(nativeExpressRewardedVideoAdWillVisible:), self);
-    QSNCall1(d, @selector(nativeExpressRewardedVideoAdDidVisible:), self);
-    QSNCall2(d, @selector(nativeExpressRewardedVideoAdDidPlayFinish:didFailWithError:), self, nil);
-    QSNCall2B(d, @selector(nativeExpressRewardedVideoAdServerRewardDidSucceed:verify:), self, YES);
-    QSNCall1(d, @selector(nativeExpressRewardedVideoAdWillClose:), self);
-    QSNCall1(d, @selector(nativeExpressRewardedVideoAdDidClose:), self);
-    QSNCall2(d, @selector(rewardedVideoAdDidPlayFinish:didFailWithError:), self, nil);
-    QSNCall2B(d, @selector(rewardedVideoAdServerRewardDidSucceed:verify:), self, YES);
-    QSNCall1(d, @selector(rewardedVideoAdDidClose:), self);
-    // 开屏 / 插屏 / 全屏
-    QSNCall1(d, @selector(splashAdDidClose:), self);
-    QSNCall1(d, @selector(splashAdDidClosed:), self);
-    QSNCall1(d, @selector(nativeExpInterstitialAdDidClose:), self);
-    QSNCall1(d, @selector(nativeExpressInterstitialAdDidClose:), self);
-    QSNCall1(d, @selector(nativeExpressFullscreenVideoAdDidClose:), self);
-    QSNCall1(d, @selector(adDidClose:), self);
-}
-
-/* 类名过滤：只处理名字里出现 ad 的类（含 Ad / Advert / RewardAd / SplashAd ...） */
-static BOOL QSNNameHasAd(const char *cn) {
+static BOOL QSNInteresting(const char *cn) {
     if (!cn || !*cn) return NO;
-    return strstr(cn, "Ad") || strstr(cn, "ad");
+    static const char *kw[] = {
+        "Block", "block", "Guard", "Risk", "Safe", "safe", "Tamper",
+        "Integrity", "Jail", "jail", "Verify", "Detect", "AntiCheat", "Security"
+    };
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+        if (strstr(cn, kw[i])) return YES;
+    return NO;
 }
 
-static NSMutableString *gReport = nil;
-static NSMutableSet *gDoneImps = nil;
-static int gHooked = 0;
-static int gFound = 0;
+static NSMutableSet *gSeenImp = nil;
 
-/* 对原 IMP 做 inline hook，Method 的 IMP 指针不动 */
-static BOOL QSNInlineHook(Class cls, SEL sel, NSString **line) {
-    Method m = class_getInstanceMethod(cls, sel);
+/* 把方法改成 返回 NO（BOOL）或 空实现（void），并对原 IMP 做 inline hook，IMP 指针不动 */
+static BOOL QSNKill(Class cls, Method m, NSString **desc) {
     if (!m) return NO;
     const char *t = method_getTypeEncoding(m);
-    if (!t || !*t) return NO;
+    const char *mn = sel_getName(method_getName(m));
+    if (!t || !*t || !mn) return NO;
+    char r = t[0];
+    if (r != 'B' && r != 'c' && r != 'v') return NO;
 
     IMP orig = method_getImplementation(m);
     if (!orig) return NO;
-
     NSNumber *key = @((uintptr_t)orig);
-    if ([gDoneImps containsObject:key]) return NO;   // 同一 IMP 已被 inline 过
-    if (!strchr(t, '@') || !strchr(t, ':')) return NO;
+    if (!gSeenImp) gSeenImp = [NSMutableSet new];
+    if ([gSeenImp containsObject:key]) return NO;
 
-    IMP newImp = NULL;
-    if (t[0] == 'B') {
-        newImp = imp_implementationWithBlock(^BOOL(id s, id vc) {
-            QSNBypass(s);
-            return NO;
-        });
-    } else if (t[0] == 'v') {
-        newImp = imp_implementationWithBlock(^(id s, id vc) {
-            QSNBypass(s);
-        });
+    IMP repl = NULL;
+    if (r == 'v') {
+        repl = imp_implementationWithBlock(^(id s, ...) { /* no-op */ });
     } else {
-        return NO;
+        repl = imp_implementationWithBlock(^BOOL(id s, ...) { return NO; });
     }
-    if (!newImp) return NO;
+    if (!repl) return NO;
 
     void *old = NULL;
-    MSHookFunction((void *)orig, (void *)newImp, &old);
-    [gDoneImps addObject:key];
-    gHooked++;
-    if (line) *line = [NSString stringWithFormat:@"%s %s %s", class_getName(cls), sel_getName(sel), t];
+    MSHookFunction((void *)orig, (void *)repl, &old);
+    [gSeenImp addObject:key];
+    gKilled++;
+    if (desc) *desc = [NSString stringWithFormat:@"%s -%s %s", class_getName(cls), mn, t];
     return YES;
 }
 
-static void QSNScan(void) {
-    if (!gReport) gReport = [NSMutableString new];
-    if (!gDoneImps) gDoneImps = [NSMutableSet new];
-
-    SEL s1 = NSSelectorFromString(@"showAdFromRootViewController:");
-    SEL s4 = NSSelectorFromString(@"showAdFromRootViewController:ritScene:ritSceneDescribe:");
+/* 扫一遍所有类，命中 isBlock 一族就杀；同时把「Block 家族」的方法名全部记录 */
+static void QSNScanBlock(void) {
+    if (!gRep) gRep = [NSMutableString new];
 
     int total = objc_getClassList(NULL, 0);
     if (total <= 0) return;
@@ -129,32 +83,56 @@ static void QSNScan(void) {
     if (!list) return;
     int got = objc_getClassList(list, total);
 
+    int dumped = 0;
     for (int i = 0; i < got; i++) {
-        const char *cn = class_getName(list[i]);
-        if (!QSNNameHasAd(cn)) continue;      // 先按名字滤掉 99%，避免类枚举特征
-
         Class c = list[i];
-        Method m1 = class_getInstanceMethod(c, s1);
-        Method m4 = class_getInstanceMethod(c, s4);
-        if (!m1 && !m4) continue;
+        const char *cn = class_getName(c);
+        if (!QSNInteresting(cn)) continue;
 
-        gFound++;
-        NSString *line = nil;
-        if (m1 && QSNInlineHook(c, s1, &line)) {
-            [gReport appendFormat:@"★ %@\n", line];
-        } else if (m1) {
-            const char *t = method_getTypeEncoding(m1);
-            [gReport appendFormat:@"· %s show1 only %s\n", cn, t ? t : "?"];
-        } else if (m4) {
-            const char *t = method_getTypeEncoding(m4);
-            [gReport appendFormat:@"· %s show4 only %s\n", cn, t ? t : "?"];
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        BOOL dumpedThis = NO;
+        for (unsigned int j = 0; j < mc; j++) {
+            const char *mn = sel_getName(method_getName(ms[j]));
+            if (!mn) continue;
+
+            if (strncmp(mn, "isBlock", 7) == 0 || strncmp(mn, "isblock", 7) == 0) {
+                NSString *d = nil;
+                if (QSNKill(c, ms[j], &d)) [gRep appendFormat:@"★ %@\n", d];
+                else [gRep appendFormat:@"! %s -%s 未能修改\n", cn, mn];
+                continue;
+            }
+
+            if (!dumpedThis && dumped < 24) {
+                if (!dumped) [gRep appendString:@"\n-- 命中关键词的类 --\n"];
+                [gRep appendFormat:@"· %s\n", cn];
+                dumped++;
+                dumpedThis = YES;
+            }
         }
+        if (ms) free(ms);
+        (void)dumped;
     }
     free(list);
 }
 
+static void (*orig_present)(id, SEL, UIViewController *, BOOL, void (^)(void));
+
+static void hook_present(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    if (vc) {
+        NSString *cn = NSStringFromClass([vc class]);
+        if ([cn containsString:@"Block"] || [cn containsString:@"Unsafe"] ||
+            [cn containsString:@"Security"] || [cn containsString:@"Jail"]) {
+            gPresent++;
+            if (gRep) [gRep appendFormat:@"⊘ 拦下呈现 %@\n", cn];
+            if (completion) completion();
+            return;
+        }
+    }
+    if (orig_present) orig_present(self, _cmd, vc, animated, completion);
+}
+
 static void QSNShowOverlay(NSString *text) {
-    if (!text.length) return;
     UIWindow *keyWin = nil;
     for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
@@ -170,51 +148,42 @@ static void QSNShowOverlay(NSString *text) {
     l.numberOfLines = 0;
     l.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightRegular];
     l.textColor = [UIColor whiteColor];
-    l.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.86];
+    l.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.88];
     l.layer.cornerRadius = 10;
     l.layer.masksToBounds = YES;
-    l.text = [NSString stringWithFormat:@"QSN v1.3  found=%d hooked=%d\n%@", gFound, gHooked, text];
+    l.userInteractionEnabled = YES;
+    l.text = [NSString stringWithFormat:@"QSN v1.4 killed=%d present=%d\n%@", gKilled, gPresent,
+                                        text.length ? text : @"(no block class hit)"];
     [l sizeToFit];
     l.frame = CGRectMake(12, 70, w, l.frame.size.height + 16);
-    l.userInteractionEnabled = YES;
-    l.textAlignment = NSTextAlignmentLeft;
     [keyWin addSubview:l];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:l
                                                                          action:@selector(removeFromSuperview)];
     [l addGestureRecognizer:tap];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
 }
 
-static void QSNBoot(void) {
-    static BOOL done = NO;
-    if (done) return;
-    done = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+/* 三次扫描：0.4s 抓 app 自身类，1.5s 抓已加载框架，4s 补一次 */
+static void QSNTimedScan(double delay, BOOL show) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            QSNScan();
-            QSNShowOverlay(gReport.length ? gReport : @"(no ad class found)");
+            QSNScanBlock();
+            if (show) QSNShowOverlay(gRep);
         }
     });
 }
 
 __attribute__((constructor)) static void QSNInit(void) {
-    // 什么重活都不在 %ctor 阶段做：先切回主队列，再挂首次 active 通知。
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidBecomeActiveNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *n) {
-                        QSNBoot();
-                    }];
+        MSHookMessageEx([UIViewController class],
+                        @selector(presentViewController:animated:completion:),
+                        (IMP)hook_present, (IMP *)&orig_present);
     });
-    // 兜底：某些启动路径可能收不到 becameActive，15 秒后强制跑一次（QSNBoot 有 done 保护）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        QSNBoot();
-    });
+    QSNTimedScan(0.4, NO);
+    QSNTimedScan(1.5, NO);
+    QSNTimedScan(4.0, YES);
 }
