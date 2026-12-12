@@ -1,0 +1,8 @@
+{
+    Filter = {
+        Bundles = (
+            "com.soda.music"
+        );
+        Mode = "Any";
+    };
+}
