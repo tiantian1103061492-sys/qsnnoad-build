@@ -1,4 +1,4 @@
-name: Build QSNNoAd (Theos container)
+name: Build QSNNoAd (linux clang)
 
 on:
   workflow_dispatch:
@@ -11,26 +11,53 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show image SDKs
+      - name: Install host toolchain
         run: |
-          docker run --rm theos/theos:latest bash -lc 'echo THEOS=$THEOS; ls $THEOS/sdks 2>/dev/null; ls $THEOS/toolchain/ 2>/dev/null'
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm dpkg-dev fakeroot make git perl \
+            libssl-dev libplist-dev libxml2-dev zlib1g-dev
+          clang --version
+          ld64.lld --version || lld --version
 
-      - name: Build deb in container
+      - name: Build ldid
         run: |
-          docker run --rm \
-            -v "$PWD":/work -w /work \
-            theos/theos:latest bash -lc '
-              set -e
-              export THEOS=/opt/theos
-              [ -d "$THEOS" ] || export THEOS=/root/theos
-              echo "THEOS=$THEOS"
-              make clean || true
-              make package FINALPACKAGE=1
-            '
+          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+          cd /tmp/ldid
+          make -j"$(nproc)" || make
+          sudo cp ./ldid /usr/local/bin/ldid 2>/dev/null || sudo cp ./ldid/ldid /usr/local/bin/ldid
+          ldid -h >/dev/null 2>&1 || true
+          echo "ldid -> $(which ldid)"
 
-      - name: Collect deb
+      - name: Install Theos
         run: |
-          ls -la packages/ || true
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Fetch iPhoneOS SDK
+        run: |
+          mkdir -p "$HOME/theos/sdks"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          cp -r iPhoneOS16.5.sdk "$HOME/theos/sdks/"
+          ls "$HOME/theos/sdks"
+
+      - name: Wire linux toolchain into Theos
+        run: |
+          TP="$HOME/theos/toolchain/linux/iphone/bin"
+          mkdir -p "$TP"
+          ln -sf "$(command -v clang)"   "$TP/clang"
+          ln -sf "$(command -v clang++)" "$TP/clang++"
+          if command -v ld64.lld >/dev/null; then ln -sf "$(command -v ld64.lld)" "$TP/ld"; fi
+          if command -v ldid      >/dev/null; then ln -sf "$(command -v ldid)"      "$TP/ldid"; fi
+          ls -l "$TP"
+          "$TP/clang" --version
+
+      - name: Build deb
+        run: |
+          make clean || true
+          make package FINALPACKAGE=1 2>&1 | tee build.log
+          echo "=== artifacts ==="
           find packages -name '*.deb' -exec sha256sum {} \;
 
       - name: Upload deb
