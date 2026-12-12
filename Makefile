@@ -8,7 +8,7 @@ TWEAK_NAME = QSNNoAd
 QSNNoAd_FILES = Tweak.xm AntiDetect.xm
 QSNNoAd_CFLAGS = -fobjc-arc -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations
 QSNNoAd_FRAMEWORKS = UIKit Foundation CoreFoundation
-# QSNNoAd_LIBRARIES = substrate  # v1.6 空壳版不依赖 substrate
+QSNNoAd_LIBRARIES = substrate
 
 # Linux 交叉编译：用 lld 名称形式，clang 才会按 darwin 目标补 -arch/-platform_version
 QSNNoAd_LDFLAGS = -fuse-ld=lld -mlinker-version=951
