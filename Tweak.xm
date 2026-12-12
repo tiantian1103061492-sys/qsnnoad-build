@@ -53,7 +53,9 @@ static void QSNCall2B(id target, SEL sel, id a1, BOOL b) {
 - (BOOL)showAdFromRootViewController:(UIViewController *)vc
                             ritScene:(NSInteger)scene
                     ritSceneDescribe:(NSString *)desc {
-    return [self showAdFromRootViewController:vc];
+    // self 在 Logos 展开后是前向声明类型，直接 [self ...] 编译不过，走 objc_msgSend
+    return ((BOOL (*)(id, SEL, UIViewController *))objc_msgSend)(
+        (id)self, @selector(showAdFromRootViewController:), vc);
 }
 %end
 
