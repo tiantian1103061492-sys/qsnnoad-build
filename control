@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.4.0
+Version: 1.5.0
 Architecture: iphoneos-arm
-Description: Stage 1 - neutralize the RASP block page (PackageBlockDelegate isBlock family -> NO / no-op, plus trophy-proof presentViewController filter). No ad hooks in this build, no dyld/sysctl hooks. Report overlay dumps hit class and method names. For TrollStore + TrollFools injection.
+Description: Stage 1 fix - block-page neutralization with fixed-signature C stubs (no variadic blocks). Scans only classes containing "block", kills isBlock/isBlock:, filters Unsafe/Security pages, dumps class+method names to overlay.
 Maintainer: local
 Author: local
 Section: Tweaks
