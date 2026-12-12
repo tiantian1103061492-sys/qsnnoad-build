@@ -25,11 +25,6 @@ static id QSNDelegate(id ad) {
     return d;
 }
 
-static void QSNCall0(id t, SEL s) {
-    if (t && [t respondsToSelector:s])
-        ((void (*)(id, SEL))objc_msgSend)(t, s);
-}
-
 static void QSNCall1(id t, SEL s, id a1) {
     if (t && [t respondsToSelector:s])
         ((void (*)(id, SEL, id))objc_msgSend)(t, s, a1);
