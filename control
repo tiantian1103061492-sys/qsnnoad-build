@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm
-Description: Skip splash/reward/fullscreen/interstitial ads and bypass jailbreak + hook detection. For TrollStore + TrollFools injection.
+Description: Skip splash/reward/fullscreen/interstitial ads. v1.1 removes all low-level dyld/path/sysctl hooks that caused launch crash. For TrollStore + TrollFools injection.
 Maintainer: local
 Author: local
 Section: Tweaks
