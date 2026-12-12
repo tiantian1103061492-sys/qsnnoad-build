@@ -104,9 +104,12 @@ static FILE *hook_fopen(const char *path, const char *mode) {
 static int (*orig_open)(const char *, int, ...);
 static int hook_open(const char *path, int flags, ...) {
     if (QSNIsJBPath(path)) { errno = ENOENT; return -1; }
-    mode_t mode = 0;
-    va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
-    return orig_open(path, flags, mode);
+    // mode_t 是可提升类型，va_arg 必须取 int 再转，否则是 UB 且 clang 报 -Wvarargs
+    va_list ap;
+    va_start(ap, flags);
+    int mode = va_arg(ap, int);
+    va_end(ap);
+    return orig_open(path, flags, (mode_t)mode);
 }
 
 static char *(*orig_getenv)(const char *);
