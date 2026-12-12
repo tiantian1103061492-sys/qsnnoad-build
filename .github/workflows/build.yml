@@ -17,7 +17,7 @@ jobs:
           sudo apt-get install -y clang lld llvm dpkg-dev fakeroot make git perl \
             libssl-dev libplist-dev libxml2-dev zlib1g-dev
           clang --version
-          ld64.lld --version || lld --version
+          which ld64.lld || ls /usr/bin/*lld*
 
       - name: Build ldid
         run: |
@@ -48,10 +48,12 @@ jobs:
           mkdir -p "$TP"
           ln -sf "$(command -v clang)"   "$TP/clang"
           ln -sf "$(command -v clang++)" "$TP/clang++"
-          if command -v ld64.lld >/dev/null; then ln -sf "$(command -v ld64.lld)" "$TP/ld"; fi
-          if command -v ldid      >/dev/null; then ln -sf "$(command -v ldid)"      "$TP/ldid"; fi
+          ln -sf "$(command -v ld64.lld)" "$TP/ld" || true
+          ln -sf "$(command -v ldid)"      "$TP/ldid" || true
           ls -l "$TP"
           "$TP/clang" --version
+          echo "=== darwin_tail fuse-ld line ==="
+          grep -rn "fuse-ld" "$HOME/theos/makefiles" || true
 
       - name: Build deb
         run: |
