@@ -17,7 +17,7 @@ jobs:
           sudo apt-get install -y clang lld llvm dpkg-dev fakeroot make git perl \
             libssl-dev libplist-dev libxml2-dev zlib1g-dev
           clang --version
-          which ld64.lld || ls /usr/bin/*lld*
+          ls /usr/bin/*lld* /usr/bin/llvm-strip* 2>/dev/null || true
 
       - name: Build ldid
         run: |
@@ -25,7 +25,6 @@ jobs:
           cd /tmp/ldid
           make -j"$(nproc)" || make
           sudo cp ./ldid /usr/local/bin/ldid 2>/dev/null || sudo cp ./ldid/ldid /usr/local/bin/ldid
-          ldid -h >/dev/null 2>&1 || true
           echo "ldid -> $(which ldid)"
 
       - name: Install Theos
@@ -46,14 +45,18 @@ jobs:
         run: |
           TP="$HOME/theos/toolchain/linux/iphone/bin"
           mkdir -p "$TP"
-          ln -sf "$(command -v clang)"   "$TP/clang"
-          ln -sf "$(command -v clang++)" "$TP/clang++"
-          ln -sf "$(command -v ld64.lld)" "$TP/ld" || true
-          ln -sf "$(command -v ldid)"      "$TP/ldid" || true
+          ln -sf "$(command -v clang)"      "$TP/clang"
+          ln -sf "$(command -v clang++)"    "$TP/clang++"
+          ln -sf "$(command -v ld64.lld)"   "$TP/ld"
+          ln -sf "$(command -v ldid)"       "$TP/ldid"
+          # strip: llvm-strip 支持 Mach-O，优先用带版本号的
+          STRIP="$(command -v llvm-strip || command -v llvm-strip-21 || command -v llvm-strip-18 || command -v strip)"
+          echo "strip -> $STRIP"
+          ln -sf "$STRIP" "$TP/strip"
+          ln -sf "$(command -v llvm-ar || command -v ar)" "$TP/ar"
+          ln -sf "$(command -v llvm-nm || command -v nm)" "$TP/nm"
           ls -l "$TP"
           "$TP/clang" --version
-          echo "=== darwin_tail fuse-ld line ==="
-          grep -rn "fuse-ld" "$HOME/theos/makefiles" || true
 
       - name: Build deb
         run: |
