@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.6.0
+Version: 1.7.0
 Architecture: iphoneos-arm
-Description: Probe build v1.6 - zero hooks, zero substrate, single UILabel to prove the dylib loads. Binary-search for the crash: tag appears = injection OK, crash = TrollFools injection path incompatible.
+Description: v1.7 alert build - zero hooks, zero substrate, one UIAlertController showing the message 4s after launch.
 Maintainer: local
 Author: local
 Section: Tweaks
