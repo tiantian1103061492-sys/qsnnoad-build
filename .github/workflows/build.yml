@@ -1,4 +1,4 @@
-name: Build QSNNoAd (Linux)
+name: Build QSNNoAd (Theos container)
 
 on:
   workflow_dispatch:
@@ -11,41 +11,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain
+      - name: Show image SDKs
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm dpkg-dev fakeroot make git \
-            libssl-dev libplist-dev libxml2-dev libcurl4-openssl-dev zlib1g-dev
+          docker run --rm theos/theos:latest bash -lc 'echo THEOS=$THEOS; ls $THEOS/sdks 2>/dev/null; ls $THEOS/toolchain/ 2>/dev/null'
 
-      - name: Build ldid
+      - name: Build deb in container
         run: |
-          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-          cd /tmp/ldid
-          git submodule update --init --recursive || true
-          make -j"$(nproc)" || make
-          if [ -f ./ldid ]; then sudo cp ./ldid /usr/local/bin/ldid; fi
-          if [ -f ./ldid/ldid ]; then sudo cp ./ldid/ldid /usr/local/bin/ldid; fi
-          which ldid && (ldid -h || true) || echo "ldid missing, will retry"
+          docker run --rm \
+            -v "$PWD":/work -w /work \
+            theos/theos:latest bash -lc '
+              set -e
+              export THEOS=/opt/theos
+              [ -d "$THEOS" ] || export THEOS=/root/theos
+              echo "THEOS=$THEOS"
+              make clean || true
+              make package FINALPACKAGE=1
+            '
 
-      - name: Install Theos
+      - name: Collect deb
         run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-
-      - name: Fetch iPhoneOS SDK
-        run: |
-          mkdir -p "$HOME/theos/sdks"
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
-          cd /tmp/sdks
-          git sparse-checkout set iPhoneOS16.5.sdk
-          cp -r iPhoneOS16.5.sdk "$HOME/theos/sdks/"
-          ls "$HOME/theos/sdks"
-
-      - name: Build deb
-        run: |
-          make clean || true
-          make package FINALPACKAGE=1 2>&1 | tee build.log
-          echo "=== artifacts ==="
+          ls -la packages/ || true
           find packages -name '*.deb' -exec sha256sum {} \;
 
       - name: Upload deb
