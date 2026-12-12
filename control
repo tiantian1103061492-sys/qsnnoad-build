@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.5.0
+Version: 1.6.0
 Architecture: iphoneos-arm
-Description: Stage 1 fix - block-page neutralization with fixed-signature C stubs (no variadic blocks). Scans only classes containing "block", kills isBlock/isBlock:, filters Unsafe/Security pages, dumps class+method names to overlay.
+Description: Probe build v1.6 - zero hooks, zero substrate, single UILabel to prove the dylib loads. Binary-search for the crash: tag appears = injection OK, crash = TrollFools injection path incompatible.
 Maintainer: local
 Author: local
 Section: Tweaks
