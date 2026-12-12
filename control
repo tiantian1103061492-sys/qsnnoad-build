@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.2.0
+Version: 1.3.0
 Architecture: iphoneos-arm
-Description: Runtime-discovered ad hook (class scan + type-encoding matched replace). v1.2 drops hardcoded class names and pops a one-shot diagnostic report listing every class that implements showAdFromRootViewController:. For TrollStore + TrollFools injection.
+Description: Low-signature ad bypass. Inline-hooks the original IMP (method IMP pointer untouched, so dladdr/IMP integrity checks still pass), scans once after first foreground, filters by class name before probing. No static %hook, no alert, overlay-based report. For TrollStore + TrollFools injection.
 Maintainer: local
 Author: local
 Section: Tweaks
