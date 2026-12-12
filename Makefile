@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = QSNNoAd
 QSNNoAd_FILES = Tweak.xm AntiDetect.xm
-QSNNoAd_CFLAGS = -fobjc-arc -Wno-unused-parameter -Wno-unused-variable
+QSNNoAd_CFLAGS = -fobjc-arc -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations
 QSNNoAd_FRAMEWORKS = UIKit Foundation CoreFoundation
 # QSNNoAd_LIBRARIES = substrate  # v1.6 空壳版不依赖 substrate
 
