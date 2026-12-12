@@ -4,78 +4,42 @@
 #import <substrate.h>
 
 /*
- * QSNNoAd v1.4 - 先拆拦截页，再谈去广告
+ * QSNNoAd v1.5 - 拦截页定位版（修 v1.4 闪退）
  *
- * v1.3 实测：found=0 hooked=0，拦截页照旧在启动瞬间出现。
- * 这个顺序说明：广告 SDK 根本没被初始化，因为在它之前 App 就被 RASP 拦住了。
- * 所以「找 showAdFromRootViewController」这条路在当前版本上永远命中 0。
+ * v1.4 闪退根因：QSNKill 里用了 imp_implementationWithBlock(^BOOL(id s, ...) {...})。
+ * 变参 block 的签名编码是 "B@?..."，imp_implementationWithBlock 要靠 block 的
+ * signature 生成跳板，变参签名生成出来的跳板是坏的 —— 方法一旦被调用就崩。
+ * 而且 v1.4 把「类名含 Safe/Verify/Detect/Security」全都算进来，扫到的类太多，
+ * 命中的方法也更杂。
  *
- * 拦截页的落点（Android 侧公开逆向已定位，iOS 为同一套 Luna 业务框架）：
- *   com.luna.biz.main.init.blockpackage.PackageBlockDelegate
- *   方法 isBlock(Boolean)  ->  插 return-void 即不再弹「当前版本不安全」
- * iOS 侧对应类名应是 Luna 前缀下的 PackageBlock / BlockPackage 一族。
- *
- * v1.4 只做两件事，不碰广告：
- *   1) 扫类名含 Block / Guard / Risk / Safe / Tamper / Integrity / Jail / Verify / Detect 的类，
- *      把 isBlock 及 isBlock: 一族全部改成 返回 NO / 空实现。
- *   2) 拦 presentViewController:，凡是类名含 Block / Unsafe / Security 的 VC 直接不呈现。
- *      这一条是兜底：即便判定逻辑换了入口，页面也弹不出来。
- *   3) 把命中的类名 + 方法名打到浮层里 —— 这就是下一步要的真机类名清单。
- *
- * 依然不做：dyld 镜像表 hook、sysctl hook、open/access/fopen hook、广告类 IMP 替换。
+ * v1.5 改法：
+ *   1) 替换函数改成固定签名的 C 函数（char ret0 / void retvoid），MSHookFunction
+ *      直接打原 IMP 机器码。C ABI 下多出来的寄存器参数被忽略，返回 0 写 w0，绝对安全。
+ *   2) 扫描范围收窄：只看类名含 block 的类（PackageBlock / BlockPackage / LunaBlock / NSBlock）。
+ *   3) 只杀 selector 正好是 isBlock / isBlock: 的方法。
+ *   4) presentViewController 只拦类名含 Unsafe / Security / PackageBlock 的页面。
+ *   5) 报告里把「含 block 的类 + 它们的方法名」全打出来 —— 这是下一步写精确 hook 的依据。
  */
 
+#define QSN_MAX_CLASS 40
+#define QSN_MAX_METH  10
+
 static NSMutableString *gRep = nil;
+static NSMutableSet *gPatched = nil;
 static int gKilled = 0;
 static int gPresent = 0;
 
-static BOOL QSNInteresting(const char *cn) {
+static char qsn_ret0(id self, SEL _cmd) { return 0; }
+static void qsn_retvoid(id self, SEL _cmd) { }
+
+static BOOL QSNNameHasBlock(const char *cn) {
     if (!cn || !*cn) return NO;
-    static const char *kw[] = {
-        "Block", "block", "Guard", "Risk", "Safe", "safe", "Tamper",
-        "Integrity", "Jail", "jail", "Verify", "Detect", "AntiCheat", "Security"
-    };
-    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
-        if (strstr(cn, kw[i])) return YES;
-    return NO;
+    return strstr(cn, "Block") || strstr(cn, "block");
 }
 
-static NSMutableSet *gSeenImp = nil;
-
-/* 把方法改成 返回 NO（BOOL）或 空实现（void），并对原 IMP 做 inline hook，IMP 指针不动 */
-static BOOL QSNKill(Class cls, Method m, NSString **desc) {
-    if (!m) return NO;
-    const char *t = method_getTypeEncoding(m);
-    const char *mn = sel_getName(method_getName(m));
-    if (!t || !*t || !mn) return NO;
-    char r = t[0];
-    if (r != 'B' && r != 'c' && r != 'v') return NO;
-
-    IMP orig = method_getImplementation(m);
-    if (!orig) return NO;
-    NSNumber *key = @((uintptr_t)orig);
-    if (!gSeenImp) gSeenImp = [NSMutableSet new];
-    if ([gSeenImp containsObject:key]) return NO;
-
-    IMP repl = NULL;
-    if (r == 'v') {
-        repl = imp_implementationWithBlock(^(id s, ...) { /* no-op */ });
-    } else {
-        repl = imp_implementationWithBlock(^BOOL(id s, ...) { return NO; });
-    }
-    if (!repl) return NO;
-
-    void *old = NULL;
-    MSHookFunction((void *)orig, (void *)repl, &old);
-    [gSeenImp addObject:key];
-    gKilled++;
-    if (desc) *desc = [NSString stringWithFormat:@"%s -%s %s", class_getName(cls), mn, t];
-    return YES;
-}
-
-/* 扫一遍所有类，命中 isBlock 一族就杀；同时把「Block 家族」的方法名全部记录 */
 static void QSNScanBlock(void) {
     if (!gRep) gRep = [NSMutableString new];
+    if (!gPatched) gPatched = [NSMutableSet new];
 
     int total = objc_getClassList(NULL, 0);
     if (total <= 0) return;
@@ -83,35 +47,51 @@ static void QSNScanBlock(void) {
     if (!list) return;
     int got = objc_getClassList(list, total);
 
-    int dumped = 0;
+    int dumpedClass = 0;
     for (int i = 0; i < got; i++) {
         Class c = list[i];
         const char *cn = class_getName(c);
-        if (!QSNInteresting(cn)) continue;
+        if (!QSNNameHasBlock(cn)) continue;
 
         unsigned int mc = 0;
         Method *ms = class_copyMethodList(c, &mc);
-        BOOL dumpedThis = NO;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+
         for (unsigned int j = 0; j < mc; j++) {
             const char *mn = sel_getName(method_getName(ms[j]));
             if (!mn) continue;
+            if (names.count < QSN_MAX_METH) [names addObject:[NSString stringWithUTF8String:mn]];
 
-            if (strncmp(mn, "isBlock", 7) == 0 || strncmp(mn, "isblock", 7) == 0) {
-                NSString *d = nil;
-                if (QSNKill(c, ms[j], &d)) [gRep appendFormat:@"★ %@\n", d];
-                else [gRep appendFormat:@"! %s -%s 未能修改\n", cn, mn];
+            BOOL exact = (strcmp(mn, "isBlock") == 0 || strcmp(mn, "isBlock:") == 0);
+            if (!exact) continue;
+
+            const char *t = method_getTypeEncoding(ms[j]);
+            if (!t || !*t) continue;
+            char r = t[0];
+            if (r != 'B' && r != 'c' && r != 'v') {
+                [gRep appendFormat:@"! %s -%s 返回类型 %c 未处理\n", cn, mn, r];
                 continue;
             }
 
-            if (!dumpedThis && dumped < 24) {
-                if (!dumped) [gRep appendString:@"\n-- 命中关键词的类 --\n"];
-                [gRep appendFormat:@"· %s\n", cn];
-                dumped++;
-                dumpedThis = YES;
-            }
+            IMP orig = method_getImplementation(ms[j]);
+            if (!orig) continue;
+            NSNumber *key = @((uintptr_t)orig);
+            if ([gPatched containsObject:key]) continue;
+
+            void *old = NULL;
+            if (r == 'v') MSHookFunction((void *)orig, (void *)qsn_retvoid, &old);
+            else          MSHookFunction((void *)orig, (void *)qsn_ret0, &old);
+            [gPatched addObject:key];
+            gKilled++;
+            [gRep appendFormat:@"★ %s -%s %s => 已改为返回 0\n", cn, mn, t];
+        }
+
+        if (dumpedClass < QSN_MAX_CLASS && names.count) {
+            if (dumpedClass == 0) [gRep appendString:@"\n-- 含 block 的类 --\n"];
+            [gRep appendFormat:@"· %s : %@\n", cn, [names componentsJoinedByString:@" "]];
+            dumpedClass++;
         }
         if (ms) free(ms);
-        (void)dumped;
     }
     free(list);
 }
@@ -120,11 +100,10 @@ static void (*orig_present)(id, SEL, UIViewController *, BOOL, void (^)(void));
 
 static void hook_present(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
     if (vc) {
-        NSString *cn = NSStringFromClass([vc class]);
-        if ([cn containsString:@"Block"] || [cn containsString:@"Unsafe"] ||
-            [cn containsString:@"Security"] || [cn containsString:@"Jail"]) {
+        const char *cn = class_getName([vc class]);
+        if (cn && (strstr(cn, "Unsafe") || strstr(cn, "Security") || strstr(cn, "PackageBlock"))) {
             gPresent++;
-            if (gRep) [gRep appendFormat:@"⊘ 拦下呈现 %@\n", cn];
+            if (gRep) [gRep appendFormat:@"⊘ 拦下呈现 %s\n", cn];
             if (completion) completion();
             return;
         }
@@ -132,7 +111,7 @@ static void hook_present(id self, SEL _cmd, UIViewController *vc, BOOL animated,
     if (orig_present) orig_present(self, _cmd, vc, animated, completion);
 }
 
-static void QSNShowOverlay(NSString *text) {
+static void QSNShowOverlay(void) {
     UIWindow *keyWin = nil;
     for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
@@ -146,14 +125,14 @@ static void QSNShowOverlay(NSString *text) {
     CGFloat w = keyWin.bounds.size.width - 24;
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(12, 70, w, 10)];
     l.numberOfLines = 0;
-    l.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightRegular];
+    l.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
     l.textColor = [UIColor whiteColor];
-    l.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.88];
+    l.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.9];
     l.layer.cornerRadius = 10;
     l.layer.masksToBounds = YES;
     l.userInteractionEnabled = YES;
-    l.text = [NSString stringWithFormat:@"QSN v1.4 killed=%d present=%d\n%@", gKilled, gPresent,
-                                        text.length ? text : @"(no block class hit)"];
+    l.text = [NSString stringWithFormat:@"QSN v1.5 killed=%d present=%d\n%@", gKilled, gPresent,
+                                        gRep.length ? gRep : @"(no block class)"];
     [l sizeToFit];
     l.frame = CGRectMake(12, 70, w, l.frame.size.height + 16);
     [keyWin addSubview:l];
@@ -162,19 +141,8 @@ static void QSNShowOverlay(NSString *text) {
                                                                          action:@selector(removeFromSuperview)];
     [l addGestureRecognizer:tap];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
-}
-
-/* 三次扫描：0.4s 抓 app 自身类，1.5s 抓已加载框架，4s 补一次 */
-static void QSNTimedScan(double delay, BOOL show) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            QSNScanBlock();
-            if (show) QSNShowOverlay(gRep);
-        }
-    });
 }
 
 __attribute__((constructor)) static void QSNInit(void) {
@@ -183,7 +151,13 @@ __attribute__((constructor)) static void QSNInit(void) {
                         @selector(presentViewController:animated:completion:),
                         (IMP)hook_present, (IMP *)&orig_present);
     });
-    QSNTimedScan(0.4, NO);
-    QSNTimedScan(1.5, NO);
-    QSNTimedScan(4.0, YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ @autoreleasepool { QSNScanBlock(); } });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            QSNScanBlock();
+            QSNShowOverlay();
+        }
+    });
 }
