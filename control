@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm
-Description: Low-signature ad bypass. Inline-hooks the original IMP (method IMP pointer untouched, so dladdr/IMP integrity checks still pass), scans once after first foreground, filters by class name before probing. No static %hook, no alert, overlay-based report. For TrollStore + TrollFools injection.
+Description: Stage 1 - neutralize the RASP block page (PackageBlockDelegate isBlock family -> NO / no-op, plus trophy-proof presentViewController filter). No ad hooks in this build, no dyld/sysctl hooks. Report overlay dumps hit class and method names. For TrollStore + TrollFools injection.
 Maintainer: local
 Author: local
 Section: Tweaks
