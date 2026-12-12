@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.7.0
+Version: 1.8.0
 Architecture: iphoneos-arm
-Description: v1.7 alert build - zero hooks, zero substrate, one UIAlertController showing the message 4s after launch.
+Description: v1.8 scan-and-hook - patches only ad-class IMPS via MSHookFunction (IMP pointer untouched), skips system base classes, dedupes shared IMPS, shows a scrollable report.
 Maintainer: local
 Author: local
 Section: Tweaks
