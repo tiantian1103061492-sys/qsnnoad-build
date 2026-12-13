@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.8.0
+Version: 1.9.0
 Architecture: iphoneos-arm
-Description: v1.8 scan-and-hook - patches only ad-class IMPS via MSHookFunction (IMP pointer untouched), skips system base classes, dedupes shared IMPS, shows a scrollable report.
+Description: v1.9 early multi-pass scan - hooks ad SDK classes at 0.6/2/5/12/30s, strict ad keywords for patching, broad candidate dump for discovery, report follows key window.
 Maintainer: local
 Author: local
 Section: Tweaks
