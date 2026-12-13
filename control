@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.6.0
+Version: 2.7.0
 Architecture: iphoneos-arm
-Description: v2.6 back-to-v1.8 real kill: hook delayed 8s so splash finishes normally (gate sees normal exposure), then show/play returns immediately - ads never appear. No report overlay. Gate classes forced to NO as fallback.
+Description: v2.7 speed-up instead of block: ad still plays so exposure/reward callbacks fire normally, but player is seeked to 90% (SDK completion threshold) and rate 4x, so a 30s ad ends in 2-4s. Hook starts at 8s to keep splash normal. Gate classes forced to NO.
 Maintainer: local
 Author: local
 Section: Tweaks
