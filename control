@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.4.0
+Version: 2.5.0
 Architecture: iphoneos-arm
-Description: v2.4 hide-not-skip + gate killer - show/play/render call the ORIGINAL and return its real value, then only setHidden ad views (no skip, no dismiss, flow completes normally so ad impression still counts). Dumps and neutralizes Block/Risk/Security/Guard/Tamper classes (isBlock -> NO). Text watchdog removes any page containing 不安全.
+Description: v2.5 hide-not-skip + gate killer + syslog diagnostics - same behaviour as 2.4 but dumps ad/gate class inventory, view tree and the risk-page VC chain to syslog (QSN| prefix) so a PC harness can capture it over USB.
 Maintainer: local
 Author: local
 Section: Tweaks
