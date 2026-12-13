@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 1.9.0
+Version: 2.0.0
 Architecture: iphoneos-arm
-Description: v1.9 early multi-pass scan - hooks ad SDK classes at 0.6/2/5/12/30s, strict ad keywords for patching, broad candidate dump for discovery, report follows key window.
+Description: v2.0 loader-only blocker - string-first class filter on main thread, loader methods (preload/loadAd/startLoad) neutralized for BDASplash/ISLandAd/EVAAd/BU/ABU classes, display pipeline untouched, background diagnostics only.
 Maintainer: local
 Author: local
 Section: Tweaks
