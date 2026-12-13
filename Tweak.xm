@@ -3,33 +3,37 @@
 #import <objc/runtime.h>
 
 /*
- * QSNNoAd v2.1 —— 放弃机器码 patch，改 Method 换指针（只换本类自己的 Method）
+ * QSNNoAd v2.2 —— 加载层 + 展示层双断，另加 UI 清扫
  *
- * v2.0 闪退原因判定（两条同时存在）：
- *   A) MSHookFunction 是直接把原 IMP 的机器码头几个字节改成跳转。0.45s 时汽水
- *      正在跑启动链，另一条线程可能正执行被改写的函数体 —— 改的瞬间就 SIGSEGV/SIGBUS，
- *      表现就是直接闪退，连报告都来不及画。
- *   B) class_getInstanceMethod() 对「子类没重写」的方法会返回父类的 Method，
- *      对它设 IMP 会连带改掉父类（= 改了整个继承链），这是 v1.8 那类崩溃的同源问题。
+ * v2.1 实测数据：hooked=2  seen=2  show=24  skip=0  pass=2
+ *   → 加载层只命中 2 个（-preload / +preload），广告照样播；
+ *   → 报告里 24 条 "未动" 就是真正画广告的那一层：
+ *      BDASplashBaseView -show / -play
+ *      BDASplashMaterialBaseView -play
+ *      BDASplashMaterialVideoContainer -play
+ *      BDASplashBaseVideoView -play
+ *      BDASplashTwistView -show / BDASplashEnhanceSlideView -show ...
+ *   素材有本地缓存时，断加载无效，必须断展示。
  *
- * v2.1 改法：
- *   1) 只用 method_setImplementation 改 Method 结构里的 IMP 指针，
- *      完全不碰可执行代码段 —— 正在跑的线程继续跑老代码，不会崩。
- *   2) 只用 class_copyMethodList() 取「本类自己实现」的方法；
- *      继承来的直接跳过，绝不改父类。
- *   3) 只断加载层（preload 系列 / load 系列 / startLoad），不碰 show/play/render/start。
+ * v2.2 三层：
+ *   1) 加载层：preload / loadAd / startLoad 系列，返回空（保留）
+ *   2) 展示层：show / play / render 系列，替换成「立刻隐藏自身 + 拆掉所在广告 VC」
+ *      —— 不是简单 no-op，否则会留一层黑屏挡着界面
+ *   3) 清扫：主线程每 0.6s 遍历一次视图树，凡类名命中广告关键词的视图直接摘掉，
+ *      并把栈顶的广告 VC dismiss 掉（兜住没走方法调用的路径）
+ *
+ * 全部用 method_setImplementation 只改 Method 里的 IMP 指针，不碰代码段；
+ * 只取 class_copyMethodList 本类自实现，继承的一律跳过。
  */
 
 #define QSN_LOADER_N 8
-#define QSN_SHOW_N   8
+#define QSN_SHOW_N   13
 
 static NSMutableString *gLog = nil;
 static NSLock *gLock = nil;
-static int gHooked = 0, gSeen = 0, gShowSeen = 0, gPass = 0, gSkipped = 0;
+static NSMutableSet *gDone = nil;
+static int gHooked = 0, gSeen = 0, gShowSeen = 0, gPass = 0, gSkipped = 0, gSwept = 0;
 static UITextView *gTV = nil;
-
-static char qsn_ret0(id self, SEL _cmd) { return 0; }
-static void qsn_retvoid(id self, SEL _cmd) { }
 
 static const char *kLoaders[QSN_LOADER_N] = {
     "preload", "preloadAd", "loadAd", "loadAd:",
@@ -37,21 +41,78 @@ static const char *kLoaders[QSN_LOADER_N] = {
 };
 
 static const char *kShows[QSN_SHOW_N] = {
-    "showAdFromRootViewController:", "showFromRootViewController:",
-    "showAd", "show", "play", "startPlay", "render", "start",
+    "show", "showAd", "showAd:", "showInView:", "showInView:duration:",
+    "showFromRootViewController:", "showAdFromRootViewController:",
+    "play", "playAd", "startPlay", "render", "startRender", "display",
 };
 
 /* 只认汽水/字节这套真实命名，避免误伤通用业务类 */
 static BOOL QSNIsAdClass(const char *cn) {
+    if (!cn || !*cn) return NO;
     static const char *kw[] = {
-        "BDASplash", "ISLandAd", "EVAAd", "SCFCompanionAdvertiser",
-        "BUNative", "BUAd", "BUSplash", "ABU", "GroMore", "GMAD",
-        "Pangle", "CSJ", "KSAd", "GDTMob", "TSKPPOFAdFeed",
+        "BDASplash", "BDAAd", "ISLandAd", "EVAAd", "SCFCompanionAdvertiser",
+        "BUAd", "BUSplash", "BUNative", "BURewarded", "ABU", "GroMore", "GMAD",
+        "Pangle", "CSJ", "KSAd", "GDTMob", "TSKPPOFAdFeed", "AdView", "AdManager",
+        "RewardVideo", "BDReward", "ExpressReward", "MannorAd",
     };
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
         if (strstr(cn, kw[i])) return YES;
     return NO;
 }
+
+static UIWindow *QSNKeyWindow(void) {
+    UIWindow *fb = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in [(UIWindowScene *)s windows]) {
+                if (!fb) fb = w;
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    if (!fb) fb = [UIApplication sharedApplication].keyWindow;
+    return fb;
+}
+
+static UIViewController *QSNTopVC(void) {
+    UIViewController *vc = QSNKeyWindow().rootViewController;
+    int guard = 0;
+    while (vc.presentedViewController && guard++ < 32) vc = vc.presentedViewController;
+    return vc;
+}
+
+/* 立刻隐藏自身，并把包着它的广告 VC 拆掉（不做这一步会留一层黑屏） */
+static void QSNHideAd(id self) {
+    if (!self) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if ([self isKindOfClass:[UIView class]]) {
+                UIView *v = (UIView *)self;
+                if (v != gTV) { [v setHidden:YES]; [v removeFromSuperview]; }
+            }
+            UIViewController *vc = nil;
+            if ([self isKindOfClass:[UIViewController class]]) {
+                vc = (UIViewController *)self;
+            } else if ([self isKindOfClass:[UIView class]]) {
+                UIResponder *r = [(UIView *)self nextResponder];
+                int guard = 0;
+                while (r && guard++ < 64) {
+                    if ([r isKindOfClass:[UIViewController class]]) { vc = (UIViewController *)r; break; }
+                    r = [r nextResponder];
+                }
+            }
+            if (!vc) vc = QSNTopVC();
+            if (vc && vc.presentingViewController) {
+                [vc dismissViewControllerAnimated:NO completion:nil];
+            }
+            [gLock lock]; gSwept++; [gLock unlock];
+        }
+    });
+}
+
+static void qsn_show_v(id self, SEL _cmd) { QSNHideAd(self); }
+static id   qsn_show_0(id self, SEL _cmd) { QSNHideAd(self); return nil; }
 
 /* 取「本类自己实现」的方法，继承的不返回 */
 static Method QSNOwnMethod(Class c, SEL sel, BOOL isClassMethod) {
@@ -67,44 +128,61 @@ static Method QSNOwnMethod(Class c, SEL sel, BOOL isClassMethod) {
     return found;
 }
 
+static BOOL QSNClaim(Method m) {
+    NSValue *k = [NSValue valueWithPointer:(void *)m];
+    BOOL fresh = NO;
+    [gLock lock];
+    if (![gDone containsObject:k]) { [gDone addObject:k]; fresh = YES; }
+    [gLock unlock];
+    return fresh;
+}
+
 static void QSNPatchClass(Class c) {
     const char *cn = class_getName(c);
 
     for (int cm = 0; cm < 2; cm++) {
+        /* 1) 加载层：返回空 */
         for (int i = 0; i < QSN_LOADER_N; i++) {
-            SEL sel = sel_registerName(kLoaders[i]);
-            Method m = QSNOwnMethod(c, sel, cm == 1);
+            Method m = QSNOwnMethod(c, sel_registerName(kLoaders[i]), cm == 1);
             if (!m) continue;
-
             const char *enc = method_getTypeEncoding(m);
             if (!enc || !*enc) continue;
             char ret = enc[0];
 
             [gLock lock]; gSeen++; [gLock unlock];
-
+            if (!QSNClaim(m)) continue;
             if (ret != 'v' && ret != 'B' && ret != 'c') {
                 [gLock lock]; gSkipped++; [gLock unlock];
                 continue;
             }
-            IMP old = method_getImplementation(m);
-            if (!old) continue;
-
-            method_setImplementation(m, (ret == 'v') ? (IMP)qsn_retvoid : (IMP)qsn_ret0);
-
+            method_setImplementation(m, (ret == 'v') ? (IMP)qsn_show_v : (IMP)qsn_show_0);
             [gLock lock]; gHooked++; [gLock unlock];
             [gLock lock];
-            if (gLog.length < 5000) [gLog appendFormat:@"★ %c%s -%s %s\n", cm ? '+' : '-', cn, kLoaders[i], enc];
+            if (gLog.length < 4000) [gLog appendFormat:@"★%c load %s -%s %s\n", cm ? '+' : '-', cn, kLoaders[i], enc];
             [gLock unlock];
         }
-    }
 
-    /* 展示层只统计，交给下一版决定是否要断 */
-    for (int i = 0; i < QSN_SHOW_N; i++) {
-        SEL sel = sel_registerName(kShows[i]);
-        if (QSNOwnMethod(c, sel, NO) || QSNOwnMethod(c, sel, YES)) {
+        /* 2) 展示层：隐藏自身 + 拆 VC */
+        for (int i = 0; i < QSN_SHOW_N; i++) {
+            Method m = QSNOwnMethod(c, sel_registerName(kShows[i]), cm == 1);
+            if (!m) continue;
+            const char *enc = method_getTypeEncoding(m);
+            if (!enc || !*enc) continue;
+            char ret = enc[0];
+
+            [gLock lock]; gShowSeen++; [gLock unlock];
+            if (!QSNClaim(m)) continue;
+            if (ret == 'v') {
+                method_setImplementation(m, (IMP)qsn_show_v);
+            } else if (ret == '@' || ret == 'B' || ret == 'c' || ret == 'q' || ret == 'i' || ret == 'Q') {
+                method_setImplementation(m, (IMP)qsn_show_0);
+            } else {
+                [gLock lock]; gSkipped++; [gLock unlock];
+                continue;
+            }
+            [gLock lock]; gHooked++; [gLock unlock];
             [gLock lock];
-            gShowSeen++;
-            if (gLog.length < 5000) [gLog appendFormat:@"→ %s -%s 未动\n", cn, kShows[i]];
+            if (gLog.length < 4000) [gLog appendFormat:@"★%c show %s -%s %s\n", cm ? '+' : '-', cn, kShows[i], enc];
             [gLock unlock];
         }
     }
@@ -127,20 +205,51 @@ static void QSNScan(void) {
     [gLock lock]; gPass++; [gLock unlock];
 }
 
-static UIWindow *QSNKeyWindow(void) {
-    UIWindow *fb = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if (![s isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in [(UIWindowScene *)s windows]) {
-                if (!fb) fb = w;
-                if (w.isKeyWindow) return w;
+/* ---------- UI 清扫 ---------- */
+
+static void QSNSweepTree(UIView *v, int depth, NSMutableArray *hits) {
+    if (!v || depth > 12 || hits.count > 200) return;
+    if (v == gTV) return;
+    const char *cn = object_getClassName(v);
+    if (QSNIsAdClass(cn)) { [hits addObject:v]; return; }
+    for (UIView *s in v.subviews) QSNSweepTree(s, depth + 1, hits);
+}
+
+static void QSNSweepTick(int remain) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            UIWindow *w = QSNKeyWindow();
+            if (w) {
+                NSMutableArray *hits = [NSMutableArray array];
+                QSNSweepTree(w, 0, hits);
+                for (UIView *v in hits) {
+                    [v setHidden:YES];
+                    [v removeFromSuperview];
+                    [gLock lock]; gSwept++; [gLock unlock];
+                }
+                /* 栈顶如果还是广告 VC，直接拆 */
+                UIViewController *vc = w.rootViewController;
+                int guard = 0;
+                while (vc && guard++ < 32) {
+                    const char *cn = object_getClassName(vc);
+                    if (QSNIsAdClass(cn) && vc.presentingViewController) {
+                        [vc dismissViewControllerAnimated:NO completion:nil];
+                        [gLock lock]; gSwept++; [gLock unlock];
+                        break;
+                    }
+                    if (!vc.presentedViewController) break;
+                    vc = vc.presentedViewController;
+                }
+            }
+            if (remain > 1) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ QSNSweepTick(remain - 1); });
             }
         }
-    }
-    if (!fb) fb = [UIApplication sharedApplication].keyWindow;
-    return fb;
+    });
 }
+
+/* ---------- 报告 ---------- */
 
 static void QSNRender(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -148,24 +257,24 @@ static void QSNRender(void) {
         if (!w) return;
         if (!gTV) {
             gTV = [[UITextView alloc] initWithFrame:
-                   CGRectMake(8, 70, w.bounds.size.width - 16, w.bounds.size.height * 0.5)];
-            gTV.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.88];
+                   CGRectMake(6, 60, w.bounds.size.width - 12, w.bounds.size.height * 0.30)];
+            gTV.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.85];
             gTV.textColor = [UIColor whiteColor];
-            gTV.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightRegular];
+            gTV.font = [UIFont monospacedSystemFontOfSize:8.0 weight:UIFontWeightRegular];
             gTV.editable = NO;
-            gTV.layer.cornerRadius = 10;
+            gTV.layer.cornerRadius = 8;
             gTV.clipsToBounds = YES;
             UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gTV action:@selector(removeFromSuperview)];
             [gTV addGestureRecognizer:tap];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(240 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [gTV removeFromSuperview];
-            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [gTV removeFromSuperview]; });
         }
         if (gTV.superview != w) { [gTV removeFromSuperview]; [w addSubview:gTV]; }
 
         [gLock lock];
         NSString *head = [NSString stringWithFormat:
-            @"QSN v2.1 hooked=%d seen=%d show=%d skip=%d pass=%d\n", gHooked, gSeen, gShowSeen, gSkipped, gPass];
+            @"QSN v2.2 hook=%d show=%d sweep=%d pass=%d skip=%d\n点一下关闭\n",
+            gHooked, gShowSeen, gSwept, gPass, gSkipped];
         gTV.text = [head stringByAppendingString:(gLog.length ? gLog : @"(no ad class)\n")];
         [gLock unlock];
     });
@@ -174,21 +283,27 @@ static void QSNRender(void) {
 __attribute__((constructor)) static void QSNInit(void) {
     gLog = [NSMutableString new];
     gLock = [NSLock new];
+    gDone = [NSMutableSet new];
 
-    /* 1.2s：启动链已过、开屏 preload 尚未落定，且只改指针不动代码段，安全 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool { QSNScan(); }
     });
-    /* 8s / 25s 补扫晚注册的类 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool { QSNScan(); }
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool { QSNScan(); }
+    });
+
+    /* 清扫：0.6s 一次，前 20 秒持续 34 次，之后交给 20s 补扫后的长尾 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNSweepTick(34); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool { QSNScan(); }
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNSweepTick(30); });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ QSNRender(); });
 }
