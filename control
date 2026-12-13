@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.3.0
+Version: 2.4.0
 Architecture: iphoneos-arm
-Description: v2.3 call-original-then-skip - show/play/render call the ORIGINAL implementation and return its real value (BOOL show returns YES), then jump via the SDK's own skip selector or a 跳过/close control tap; fallback only hides views, never dismisses VCs during startup. Sweep starts at 10s.
+Description: v2.4 hide-not-skip + gate killer - show/play/render call the ORIGINAL and return its real value, then only setHidden ad views (no skip, no dismiss, flow completes normally so ad impression still counts). Dumps and neutralizes Block/Risk/Security/Guard/Tamper classes (isBlock -> NO). Text watchdog removes any page containing 不安全.
 Maintainer: local
 Author: local
 Section: Tweaks
