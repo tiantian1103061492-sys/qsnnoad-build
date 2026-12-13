@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.9.0
+Version: 3.0.0
 Architecture: iphoneos-arm
-Description: v2.9 zero-hook UI automation - no method_setImplementation, no MSHookFunction, no code-segment patching. Finds the skip control in the ad view tree and fires UIControlEventTouchUpInside (identical to a user tap), falls back to seeking the ad AVPlayer to 92% at 3x with per-player mute, dismisses the ad VC only at 12s if neither worked. Ad-page detection by BDASplash/ISLandAd/EVAAd class names. All diagnostics to syslog.
+Description: v3.0 zero-hook UI automation, hardened. No method_setImplementation, no MSHookFunction, no code-segment patching. Ad-page detection now also digs 4 levels into the rootVC view tree and falls back to keyWindow. Skip control fired via UIControl sendActions, and if the skip is a UILabel with a UITapGestureRecognizer it fires the gesture target-action through _targets KVC. AVPlayer seek to 92 percent at 3x with per-player mute. Tick 0.2s, depth 12, dismiss only at 12s.
 Maintainer: local
 Author: local
 Section: Tweaks
