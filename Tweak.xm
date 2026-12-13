@@ -38,6 +38,21 @@ static NSMutableDictionary *gOrig = nil;
 static int gHooked = 0, gSeen = 0, gPass = 0, gHid = 0, gGate = 0, gRisk = 0, gSwept = 0;
 static UITextView *gTV = nil;
 
+/* 所有诊断都往 syslog 里吐一行 QSN|... ，PC 端 autotest.py 直接抓，
+   不用再靠手机截图念数字 */
+static void QSNLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"QSN|%@", s);
+}
+
+static void QSNLogRisk(UIViewController *vc, UIView *hit);
+static void QSNLogInventory(void);
+static void QSNLogViews(void);
+static int gRiskLogged = 0;
+
 static const char *kLoaders[QSN_LOADER_N] = {
     "preload", "preloadAd", "loadAd", "loadAd:",
     "loadSplashAd", "startLoad", "loadFullScreenAd", "loadRewardVideoAd",
@@ -357,6 +372,7 @@ static void QSNWatchTick(int remain, BOOL aggressive) {
                 if (hit) {
                     UIViewController *vc = QSNOwningVC(hit);
                     [gLock lock]; gRisk++; [gLock unlock];
+                    if (!gRiskLogged) { gRiskLogged = 1; QSNLogRisk(vc, hit); }
                     if (vc && vc.presentingViewController) {
                         [vc dismissViewControllerAnimated:NO completion:nil];
                     } else if (vc && vc.view) {
@@ -391,6 +407,88 @@ static void QSNWatchTick(int remain, BOOL aggressive) {
     });
 }
 
+/* ---------- syslog 诊断 dump ---------- */
+
+static void QSNLogInventory(void) {
+    int total = objc_getClassList(NULL, 0);
+    if (total <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)total);
+    if (!list) return;
+    int got = objc_getClassList(list, total);
+    int adN = 0, gateN = 0;
+    for (int i = 0; i < got; i++) {
+        Class c = list[i];
+        const char *cn = class_getName(c);
+        if (!cn || !*cn) continue;
+        BOOL isAd = QSNIsAdClass(cn);
+        BOOL isGate = isAd ? NO : QSNIsGateClass(cn);
+        if (!isAd && !isGate) continue;
+
+        NSMutableString *ms = [NSMutableString string];
+        for (int cm = 0; cm < 2; cm++) {
+            Class t = cm ? object_getClass((id)c) : c;
+            unsigned int cnt = 0;
+            Method *mm = class_copyMethodList(t, &cnt);
+            int shown = 0;
+            for (unsigned int k = 0; k < cnt && shown < 14; k++) {
+                const char *sn = sel_getName(method_getName(mm[k]));
+                const char *enc = method_getTypeEncoding(mm[k]);
+                [ms appendFormat:@"%c%s(%s) ", cm ? '+' : '-', sn, enc ? enc : "?"];
+                shown++;
+            }
+            if (mm) free(mm);
+        }
+        QSNLog(@"%@|%s|%@", isAd ? @"ADS" : @"GATE", cn, ms);
+        if (isAd) adN++; else gateN++;
+    }
+    free(list);
+    QSNLog(@"INV|ad=%d|gate=%d|hook=%d|hid=%d|gateHit=%d|risk=%d", adN, gateN, gHooked, gHid, gGate, gRisk);
+}
+
+static void QSNLogTree(UIView *v, int depth, int *n) {
+    if (!v || depth > 8 || *n > 170) return;
+    (*n)++;
+    NSMutableString *pad = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [pad appendString:@"  "];
+    QSNLog(@"VIEW|%@%s|hid=%d|a=%.2f", pad, object_getClassName(v),
+           v.isHidden ? 1 : 0, (double)v.alpha);
+    for (UIView *s in v.subviews) QSNLogTree(s, depth + 1, n);
+}
+
+static void QSNLogViews(void) {
+    UIWindow *w = QSNTopWindow();
+    if (!w) { QSNLog(@"VIEW|no-window"); return; }
+    int n = 0;
+    QSNLog(@"VIEW|ROOT|%s|rootVC=%s", object_getClassName(w),
+           w.rootViewController ? object_getClassName(w.rootViewController) : "nil");
+    QSNLogTree(w, 0, &n);
+    QSNLog(@"VIEW|count=%d", n);
+}
+
+static void QSNLogRisk(UIViewController *vc, UIView *hit) {
+    QSNLog(@"RISK|HIT|%s", hit ? object_getClassName(hit) : "?");
+    Class c = vc ? [vc class] : Nil;
+    NSMutableString *chain = [NSMutableString string];
+    int g = 0;
+    while (c && g++ < 12) {
+        [chain appendFormat:@"%s<", class_getName(c)];
+        c = class_getSuperclass(c);
+    }
+    QSNLog(@"RISK|VC|%s|CHAIN|%@", vc ? object_getClassName(vc) : "?", chain);
+    if (vc) {
+        unsigned int cnt = 0;
+        Method *ms = class_copyMethodList([vc class], &cnt);
+        NSMutableString *ml = [NSMutableString string];
+        for (unsigned int i = 0; i < cnt && i < 36; i++)
+            [ml appendFormat:@"%s ", sel_getName(method_getName(ms[i]))];
+        if (ms) free(ms);
+        QSNLog(@"RISK|VCMS|%@", ml);
+    }
+    UIWindow *w = QSNTopWindow();
+    QSNLog(@"RISK|WIN|%s|ROOT|%s", w ? object_getClassName(w) : "?",
+           (w && w.rootViewController) ? object_getClassName(w.rootViewController) : "?");
+}
+
 /* ---------- 报告 ---------- */
 
 static void QSNRender(void) {
@@ -414,7 +512,7 @@ static void QSNRender(void) {
 
         [gLock lock];
         NSString *head = [NSString stringWithFormat:
-            @"QSN v2.4 hook=%d hid=%d gate=%d risk=%d sweep=%d pass=%d\n点一下关闭\n",
+            @"QSN v2.5 hook=%d hid=%d gate=%d risk=%d sweep=%d pass=%d\n点一下关闭\n",
             gHooked, gHid, gGate, gRisk, gSwept, gPass];
         gTV.text = [head stringByAppendingString:(gLog.length ? gLog : @"(no ad class)\n")];
         [gLock unlock];
@@ -426,6 +524,8 @@ __attribute__((constructor)) static void QSNInit(void) {
     gLock = [NSLock new];
     gDone = [NSMutableSet new];
     gOrig = [NSMutableDictionary new];
+
+    QSNLog(@"BOOT|v2.5|bundle=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -453,4 +553,18 @@ __attribute__((constructor)) static void QSNInit(void) {
                    dispatch_get_main_queue(), ^{ QSNRender(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ QSNRender(); });
+
+    /* syslog 诊断：视图树 + 类清单，PC 端自动抓 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNLogViews(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool { QSNLogInventory(); }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNLogViews(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(22.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool { QSNLogInventory(); }
+    });
 }
