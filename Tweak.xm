@@ -1,83 +1,73 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <substrate.h>
 
 /*
- * QSNNoAd v2.6 —— 回到 v1.8 的「真拦截」，但去掉那块黑框
+ * QSNNoAd v2.7 —— 加速播完，而不是拦截（唯一能同时保住奖励的做法）
  *
- * ===== 为什么改回 v1.8（重要，别再来回折腾）=====
- * 昨晚 03:00 那次 GitHub 构建的 1.8.0（dylib 69328 字节）是可用的：
- *   · 延迟 8 秒才 hook
- *   · 类名命中广告特征后，把 show/play 直接返回，广告根本不弹 = 真跳过
+ * ===== 为什么不再拦截 show =====
+ * 穿山甲 SDK 的奖励链路（依据 SDK 回调文档）：
+ *   show → 曝光上报 → 播放器播到 90% 或播完 → rewardedVideoAdDidPlayFinish
+ *        → rewardedVideoAdServerRewardDidSucceed:verify:  → App 发奖
  *
- * 今天 2.1~2.5 全部失效，根因不是 hook 写错，而是**太早动手**：
- *   1 秒就 hook → 开屏广告被掐掉 → 汽水判定「开屏没正常曝光」→ 弹「不安全」
- *   只能退化成「广告照播 + 盖住」，于是从「跳过」变成「等 30 秒」。
+ * didPlayFinish 是**纯客户端事件**，由播放器进度驱动。
+ * 把 show 直接返回 void，播放器根本不会启动，进度永远到不了 90%，
+ * didPlayFinish 不会触发，奖励必然拿不到。
+ * 这就是 v1.8 看起来「跳过」但奖励一直没到账的原因。
  *
- * v1.8 之所以没触发闸门：开屏广告在启动后 3~5 秒就播完了，
- * 8 秒后才动手，闸门检查时开屏是正常完成的，看不到异常。
+ * ===== v2.7 的做法 =====
+ *   1) 启动后 8 秒内不动任何东西 —— 让开屏广告正常播完，
+ *      风控闸门检查时看到的是正常曝光（v2.1~v2.3 全死在这一条上）。
+ *   2) 8 秒后开始看护，每 0.3 秒扫一次：
+ *      顶层视图里出现类名带广告特征的 VC/View 时，
+ *      · 找到 AVPlayerLayer → 把播放位置 seek 到 90%，并把 rate 拉到 4x
+ *        （90% 是 SDK 判定「看完」的阈值，seek 是合法操作，不是异常速率）
+ *      · 找不到播放器（H5 激励视频）→ 把广告视图 alpha 压到 0.03
+ *        画面几乎不可见，但仍在渲染、仍在产生曝光
+ *   3) 15 秒后如果广告页还在，才允许强拆 VC（兜底，正常情况到不了这步）
+ *   4) 风控闸门类（Block/Risk/Guard/Tamper…）的 BOOL 判定打回 NO
  *
- * ===== v2.6 与 v1.8 的差别 =====
- *   1) 去掉那个半透明黑色报告面板（v1.8 会挡屏 240 秒，很烦）
- *   2) hook 点从「构造后 8 秒」改成「构造后 8 秒 + 再确认一次 12 秒」，
- *      防止某些冷启动慢的机型 8 秒时 SDK 还没注册完
- *   3) 闸门类（类名带 Block/Risk/Guard/Tamper…）的 BOOL 判定一律打回 NO，
- *      放在 10 秒后执行，作为兜底：万一还是弹了，也不让它判定成「异常」
- *   4) 全程 syslog 打 QSN| 前缀，PC 端能直接抓，不靠手机截图
- *
- * 铁律：**不要在 8 秒之前 hook 任何 show/preload 方法。**
- *       这是 v2.1~v2.3 全部翻车的唯一原因。
+ * 结果：广告真的播了、曝光真的报了、播放完成真的触发了，
+ *       但你看不见，而且只花 2~4 秒。
  */
 
-#define QSN_SEL_COUNT 6
-#define QSN_HOOK_DELAY 8.0
-#define QSN_HOOK_RETRY 12.0
-#define QSN_GATE_DELAY 10.0
+#define QSN_AD_DELAY      8.0     /* 8 秒内绝不动手：躲开开屏闸门 */
+#define QSN_GATE_DELAY   10.0
+#define QSN_TICK         0.3      /* 看护间隔 */
+#define QSN_SEEK_RATIO   0.90     /* 播到 90% SDK 即判完成 */
+#define QSN_RATE         4.0
+#define QSN_HARD_SWEEP   15.0
 
-static NSMutableSet *gPatchedIMP = nil;
 static NSLock *gLock = nil;
-static int gHooked = 0, gSeen = 0, gGate = 0, gPass = 0;
-
-static char qsn_ret0(id self, SEL _cmd) { return 0; }
-static void qsn_retvoid(id self, SEL _cmd) { }
+static int gSeeks = 0, gDims = 0, gGate = 0, gAdPages = 0, gSwept = 0;
+static BOOL gWatchOn = NO;
 
 static void QSNLog(NSString *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
+    va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"QSN|%@", s);
 }
 
-/* 只认明确的 SDK 前缀与关键词，不用裸 "ad"（否则命中 load/download） */
-static BOOL QSNLooksLikeAd(const char *cn) {
+/* ---------- 类名判定 ---------- */
+
+static BOOL QSNIsAdClass(const char *cn) {
     if (!cn || !*cn) return NO;
     static const char *kw[] = {
-        "BUNative", "BUAd", "BUSplash", "BURewarded", "BUInterstitial", "BUFullscreen",
-        "ABU", "GroMore", "GMAD", "Pangle", "CSJ", "TTAd", "BDAd", "KSAd", "GDT",
-        "SplashAd", "RewardVideo", "InterstitialAd", "FullscreenVideo", "ExpressAd",
-        "NativeAd", "AdSlot", "AdManager", "AdLoader", "AdView",
-        "RewardedAd", "UnifiedAd", "AdnSDK", "AdSDK", "BannerAd",
+        "BURewarded", "RewardVideo", "BURewardedVideo", "ExpressReward",
+        "BUAd", "BUSplash", "BUNative", "BUInterstitial", "BUFullscreen",
+        "ABU", "GroMore", "GMAD", "Pangle", "CSJ", "TTAd", "BDAd", "KSAd",
+        "GDTMob", "GDTNative", "SplashAd", "InterstitialAd", "FullscreenVideo",
+        "RewardedAd", "NativeAd", "AdViewController", "AdPresent",
     };
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
         if (strstr(cn, kw[i])) return YES;
     return NO;
 }
 
-static BOOL QSNIsSystemClass(const char *cn) {
-    static const char *sys[] = {
-        "UIView", "UIViewController", "UIWindow", "UIApplication", "UILabel",
-        "UIButton", "UIAlertController", "NSObject", "UINavigationController",
-        "UITabBarController", "UIResponder", "CALayer",
-    };
-    for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++)
-        if (strcmp(cn, sys[i]) == 0) return YES;
-    return NO;
-}
-
-/* 闸门类：名字里带这些词的，判定方法一律打回 NO */
 static BOOL QSNIsGateClass(const char *cn) {
     if (!cn || !*cn) return NO;
     static const char *kw[] = {
@@ -101,75 +91,112 @@ static BOOL QSNIsGateSel(const char *sn) {
     return NO;
 }
 
-static const char *kSelectors[QSN_SEL_COUNT] = {
-    "showAdFromRootViewController:",
-    "showAdFromRootViewController:ritScene:ritSceneDescribe:",
-    "showFromRootViewController:",
-    "showAd",
-    "startPlay",
-    "play",
-};
+/* ---------- 窗口 ---------- */
 
-/* 直接打 IMP 机器码，Method 结构里的 IMP 指针保持原值，
-   dladdr() 查出来仍落在原镜像内 —— 绕开「IMP 归属」校验 */
-static void QSNPatchAdMethods(void) {
-    if (!gPatchedIMP) gPatchedIMP = [NSMutableSet new];
-    if (!gLock) gLock = [NSLock new];
-
-    int total = objc_getClassList(NULL, 0);
-    if (total <= 0) return;
-    Class *list = (Class *)malloc(sizeof(Class) * (size_t)total);
-    if (!list) return;
-    int got = objc_getClassList(list, total);
-
-    for (int i = 0; i < got; i++) {
-        Class c = list[i];
-        const char *cn = class_getName(c);
-        if (!cn || !*cn) continue;
-        if (QSNIsSystemClass(cn)) continue;
-        if (!QSNLooksLikeAd(cn)) continue;
-
-        for (int k = 0; k < QSN_SEL_COUNT; k++) {
-            SEL sel = sel_registerName(kSelectors[k]);
-            Method m = class_getInstanceMethod(c, sel);
-            if (!m) continue;
-
-            const char *enc = method_getTypeEncoding(m);
-            if (!enc || !*enc) continue;
-            char ret = enc[0];
-
-            [gLock lock]; gSeen++; [gLock unlock];
-
-            if (ret != 'v' && ret != 'B' && ret != 'c') continue;
-
-            IMP orig = method_getImplementation(m);
-            if (!orig) continue;
-
-            NSNumber *key = @((uintptr_t)orig);
-            [gLock lock];
-            BOOL fresh = ![gPatchedIMP containsObject:key];
-            if (fresh) [gPatchedIMP addObject:key];
-            [gLock unlock];
-            if (!fresh) continue;   /* 父子类共享 IMP，重复 patch 必崩 */
-
-            void *old = NULL;
-            if (ret == 'v') MSHookFunction((void *)orig, (void *)qsn_retvoid, &old);
-            else            MSHookFunction((void *)orig, (void *)qsn_ret0, &old);
-
-            [gLock lock]; gHooked++; [gLock unlock];
-            QSNLog(@"KILL %s -%s %s", cn, kSelectors[k], enc);
+static UIWindow *QSNTopWindow(void) {
+    UIWindow *best = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in [(UIWindowScene *)s windows]) {
+                if (w.isHidden || w.alpha < 0.01) continue;
+                if (!best || w.windowLevel >= best.windowLevel) best = w;
+            }
         }
     }
-    free(list);
-    [gLock lock]; gPass++; [gLock unlock];
-    QSNLog(@"ADHOOK|pass=%d|hooked=%d|seen=%d", gPass, gHooked, gSeen);
+    if (!best) best = [UIApplication sharedApplication].keyWindow;
+    return best;
 }
 
-/* 兜底：闸门类的 BOOL 判定打回 NO */
+static UIViewController *QSNTopVC(void) {
+    UIViewController *vc = QSNTopWindow().rootViewController;
+    int guard = 0;
+    while (vc.presentedViewController && guard++ < 32) vc = vc.presentedViewController;
+    return vc;
+}
+
+/* ---------- 核心：找播放器，seek 到 90% ---------- */
+
+static void QSNSpeedUpTree(UIView *v, int depth, BOOL *foundPlayer) {
+    if (!v || depth > 14) return;
+
+    if ([v.layer isKindOfClass:[AVPlayerLayer class]]) {
+        AVPlayer *p = [(AVPlayerLayer *)v.layer player];
+        if (p) {
+            *foundPlayer = YES;
+            AVPlayerItem *it = p.currentItem;
+            if (it) {
+                CMTime dur = it.duration;
+                CMTime cur = p.currentTime;
+                if (CMTIME_IS_NUMERIC(dur) && CMTIME_IS_NUMERIC(cur)) {
+                    double d = CMTimeGetSeconds(dur);
+                    double c = CMTimeGetSeconds(cur);
+                    /* duration 为 0 说明还没 ready，跳过 */
+                    if (d > 3.0 && c < d * (QSN_SEEK_RATIO - 0.02)) {
+                        [p seekToTime:CMTimeMakeWithSeconds(d * QSN_SEEK_RATIO, 600)
+                    toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                        [gLock lock]; gSeeks++; [gLock unlock];
+                        QSNLog(@"SEEK|%.1f->%.1f|dur=%.1f", c, d * QSN_SEEK_RATIO, d);
+                    }
+                }
+            }
+            if (p.rate < QSN_RATE && p.rate > 0.01) {
+                [p setRate:QSN_RATE];
+            }
+        }
+    }
+
+    for (UIView *s in v.subviews) QSNSpeedUpTree(s, depth + 1, foundPlayer);
+}
+
+/* H5 激励视频没有 AVPlayerLayer，只能压暗 */
+static void QSNDimTree(UIView *v, int depth) {
+    if (!v || depth > 10) return;
+    if (v.alpha > 0.05 && v.window) {
+        v.alpha = 0.03;
+        [gLock lock]; gDims++; [gLock unlock];
+    }
+    for (UIView *s in v.subviews) QSNDimTree(s, depth + 1);
+}
+
+/* 判断当前顶层是不是广告页 */
+static BOOL QSNOnAdPage(void) {
+    UIViewController *vc = QSNTopVC();
+    int guard = 0;
+    while (vc && guard++ < 12) {
+        if (QSNIsAdClass(object_getClassName(vc))) return YES;
+        vc = vc.presentingViewController;
+    }
+    /* 也扫一下顶层窗口的直接子视图类名 */
+    UIWindow *w = QSNTopWindow();
+    for (UIView *s in w.subviews) {
+        if (QSNIsAdClass(object_getClassName(s))) return YES;
+    }
+    return NO;
+}
+
+static void QSNTick(void) {
+    if (!gWatchOn) return;
+
+    if (QSNOnAdPage()) {
+        [gLock lock]; gAdPages++; [gLock unlock];
+        UIWindow *w = QSNTopWindow();
+        if (w) {
+            BOOL found = NO;
+            QSNSpeedUpTree(w, 0, &found);
+            if (!found) QSNDimTree(w, 0);
+        }
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_TICK * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNTick(); });
+}
+
+/* ---------- 闸门兜底 ---------- */
+
 static BOOL qsn_gate_NO(id self, SEL _cmd) { return NO; }
 
 static void QSNPatchGates(void) {
-    if (!gLock) gLock = [NSLock new];
     int total = objc_getClassList(NULL, 0);
     if (total <= 0) return;
     Class *list = (Class *)malloc(sizeof(Class) * (size_t)total);
@@ -180,7 +207,7 @@ static void QSNPatchGates(void) {
         Class c = list[i];
         const char *cn = class_getName(c);
         if (!cn || !*cn) continue;
-        if (QSNLooksLikeAd(cn)) continue;
+        if (QSNIsAdClass(cn)) continue;
         if (!QSNIsGateClass(cn)) continue;
 
         for (int cm = 0; cm < 2; cm++) {
@@ -205,27 +232,42 @@ static void QSNPatchGates(void) {
     QSNLog(@"GATESUM|patched=%d", gGate);
 }
 
+/* ---------- 15 秒后的兜底强拆 ---------- */
+
+static void QSNHardSweep(void) {
+    UIViewController *vc = QSNTopWindow().rootViewController;
+    int guard = 0;
+    while (vc && guard++ < 32) {
+        const char *cn = object_getClassName(vc);
+        if (QSNIsAdClass(cn) && vc.presentingViewController) {
+            [vc dismissViewControllerAnimated:NO completion:nil];
+            [gLock lock]; gSwept++; [gLock unlock];
+            QSNLog(@"SWEEP|%s", cn);
+            break;
+        }
+        if (!vc.presentedViewController) break;
+        vc = vc.presentedViewController;
+    }
+    QSNLog(@"SUM|adPages=%d|seeks=%d|dims=%d|gate=%d|swept=%d", gAdPages, gSeeks, gDims, gGate, gSwept);
+}
+
 __attribute__((constructor)) static void QSNInit(void) {
-    gPatchedIMP = [NSMutableSet new];
     gLock = [NSLock new];
+    QSNLog(@"BOOT|v2.7|bundle=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
 
-    QSNLog(@"BOOT|v2.6|bundle=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
-
-    /* 关键：8 秒内什么都不做，让开屏广告正常播完，闸门看不到异常 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_HOOK_DELAY * NSEC_PER_SEC)),
+    /* 8 秒内一动不动，让开屏正常播完 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_AD_DELAY * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        @autoreleasepool { QSNPatchAdMethods(); }
+        gWatchOn = YES;
+        QSNLog(@"WATCH|on");
+        QSNTick();
     });
 
-    /* 冷启动慢的机型，12 秒再扫一遍补齐 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_HOOK_RETRY * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @autoreleasepool { QSNPatchAdMethods(); }
-    });
-
-    /* 闸门兜底，放在 10 秒，同样避开开屏 */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_GATE_DELAY * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool { QSNPatchGates(); }
     });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_HARD_SWEEP * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ QSNHardSweep(); });
 }
