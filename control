@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.8.0
+Version: 2.9.0
 Architecture: iphoneos-arm
-Description: v2.8 reflective hooks + speed-up playback. Dumps ad class method tables to syslog, then installs only encoding-verified hooks: splash config patch (no material downloaded), ad-failure reason rewritten to AD_CANCEL_USER_SKIP, rewarded video seeked to 90% at 4x with per-player mute. Gate BOOL methods forced NO. Nothing touched during first 8s.
+Description: v2.9 zero-hook UI automation - no method_setImplementation, no MSHookFunction, no code-segment patching. Finds the skip control in the ad view tree and fires UIControlEventTouchUpInside (identical to a user tap), falls back to seeking the ad AVPlayer to 92% at 3x with per-player mute, dismisses the ad VC only at 12s if neither worked. Ad-page detection by BDASplash/ISLandAd/EVAAd class names. All diagnostics to syslog.
 Maintainer: local
 Author: local
 Section: Tweaks
