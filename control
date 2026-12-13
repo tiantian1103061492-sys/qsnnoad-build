@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.5.0
+Version: 2.6.0
 Architecture: iphoneos-arm
-Description: v2.5 hide-not-skip + gate killer + syslog diagnostics - same behaviour as 2.4 but dumps ad/gate class inventory, view tree and the risk-page VC chain to syslog (QSN| prefix) so a PC harness can capture it over USB.
+Description: v2.6 back-to-v1.8 real kill: hook delayed 8s so splash finishes normally (gate sees normal exposure), then show/play returns immediately - ads never appear. No report overlay. Gate classes forced to NO as fallback.
 Maintainer: local
 Author: local
 Section: Tweaks
