@@ -3,9 +3,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 /*
- * QSNNoAd v2.9 —— 零 hook，纯 UI 层代点
+ * QSNNoAd v3.0 —— 零 hook，纯 UI 层代点（v2.9 加固版）
  *
  * ===== 为什么推翻 v2.8 的所有 hook =====
  *
@@ -60,13 +61,15 @@
  *   5) 屏幕只留一条 22pt 高的半透明条，4 秒后自动消失，不挡界面、不叠字
  */
 
-#define QSN_VER          @"v2.9"
+#define QSN_VER          @"v3.0"
 #define QSN_START_DELAY   1.2
-#define QSN_TICK          0.12
+#define QSN_TICK          0.20
 #define QSN_DUMP_DELAY    2.5
-#define QSN_DISMISS_TICK  100      /* 0.12s * 100 = 12s */
+#define QSN_DISMISS_TICK  60       /* 0.20s * 60 = 12s */
 #define QSN_SEEK_RATIO    0.92
 #define QSN_RATE          3.0
+#define QSN_SCAN_DEPTH    12
+#define QSN_PROBE_DEPTH    4
 
 static NSLock *gLock = nil;
 static int gTick = 0, gClicks = 0, gSeeks = 0, gMutes = 0, gAdPages = 0, gDismissed = 0;
@@ -120,19 +123,43 @@ static UIWindow *QSNTopWindow(void) {
     return best;
 }
 
+/* 广告页判定第二道：有些广告不 present，直接挂在主窗口 rootVC 的视图树里，
+ * 所以沿视图树往下挖 4 层看类名。 */
+static BOOL QSNDigAdView(UIView *v, int depth) {
+    if (!v || depth > QSN_PROBE_DEPTH) return NO;
+    if (QSNIsAdName(object_getClassName(v))) return YES;
+    for (UIView *s in v.subviews) if (QSNDigAdView(s, depth + 1)) return YES;
+    return NO;
+}
+
 /* 从最高窗口的 rootVC 往下找广告 VC；开屏有时是替换 rootVC，所以 root 本身也查 */
 static UIViewController *QSNFindAdVC(void) {
     UIViewController *vc = QSNTopWindow().rootViewController;
+    UIViewController *hit = nil;
     int guard = 0;
     while (vc && guard++ < 32) {
-        if (QSNIsAdName(object_getClassName(vc))) return vc;
+        if (QSNIsAdName(object_getClassName(vc))) { hit = vc; break; }
         if (!vc.presentedViewController) break;
         vc = vc.presentedViewController;
     }
-    /* VC 名字不像，再看视图树第一层 */
+    if (hit) return hit;
+
+    /* 第二道：窗口第一层 + rootVC 视图树前 4 层 */
     UIWindow *w = QSNTopWindow();
     for (UIView *s in w.subviews) {
-        if (QSNIsAdName(object_getClassName(s))) return vc ?: w.rootViewController;
+        if (QSNIsAdName(object_getClassName(s))) return w.rootViewController;
+    }
+    if (w.rootViewController.view && QSNDigAdView(w.rootViewController.view, 0))
+        return w.rootViewController;
+
+    /* 第三道：keyWindow 兜底（开屏 window 有时不参与 connectedScenes 排序） */
+    UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+    if (kw && kw != w) {
+        if (kw.rootViewController.view && QSNDigAdView(kw.rootViewController.view, 0))
+            return kw.rootViewController;
+        for (UIView *s in kw.subviews) {
+            if (QSNIsAdName(object_getClassName(s))) return kw.rootViewController;
+        }
     }
     return nil;
 }
@@ -176,6 +203,45 @@ static BOOL QSNFire(UIControl *c) {
     }
 }
 
+/* 手势触发：很多广告的「跳过」是 UILabel + UITapGestureRecognizer，没有 UIControl，
+ * sendActions 完全无效。走 _targets KVC 直接调 target-action，等价于识别成功一次 tap。 */
+static BOOL QSNFireGesture(UIView *v) {
+    if (!v || v.gestureRecognizers.count == 0) return NO;
+    for (UIGestureRecognizer *g in v.gestureRecognizers) {
+        if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+        @try {
+            NSArray *targets = [g valueForKey:@"_targets"];
+            for (id t in targets) {
+                id target = [t valueForKey:@"_target"];
+                NSString *selName = [t valueForKey:@"_action"];
+                if (!target || selName.length == 0) continue;
+                SEL sel = NSSelectorFromString(selName);
+                if (sel && [target respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, g);
+                    QSNLog(@"GEST|%s|%s", object_getClassName(v), selName.UTF8String);
+                    return YES;
+                }
+            }
+        } @catch (NSException *e) { }
+    }
+    return NO;
+}
+
+/* 一个节点上的「点击」全路径：先 UIControl，再手势 */
+static BOOL QSNTryTap(UIView *v) {
+    UIControl *c = QSNNearestControl(v);
+    if (c && QSNFire(c)) return YES;
+    if (QSNFireGesture(v)) return YES;
+    /* 兄弟节点上可能挂着手势 */
+    UIView *p = v.superview;
+    int g = 0;
+    while (p && g++ < 3) {
+        if (QSNFireGesture(p)) return YES;
+        p = p.superview;
+    }
+    return NO;
+}
+
 /* ================= 播放器：seek + 静音 ================= */
 
 static void QSNNudgePlayer(AVPlayer *p) {
@@ -208,7 +274,7 @@ static void QSNNudgePlayer(AVPlayer *p) {
 /* ================= 视图树扫描 ================= */
 
 static void QSNScan(UIView *v, int depth, BOOL *clicked, BOOL *player) {
-    if (!v || depth > 16) return;
+    if (!v || depth > QSN_SCAN_DEPTH) return;
     if (v.hidden || v.alpha < 0.02) return;
 
     if ([v.layer isKindOfClass:[AVPlayerLayer class]]) {
@@ -226,12 +292,13 @@ static void QSNScan(UIView *v, int depth, BOOL *clicked, BOOL *player) {
             if (!txt.length) txt = [b titleForState:UIControlStateHighlighted];
         }
         if (QSNIsSkipText(txt)) {
-            UIControl *c = QSNNearestControl(v);
-            if (c && QSNFire(c)) {
+            if (QSNTryTap(v)) {
                 *clicked = YES;
                 [gLock lock]; gClicks++; [gLock unlock];
                 QSNLog(@"CLICK|%s|text=%@", object_getClassName(v), txt);
                 return;
+            } else {
+                QSNLog(@"CLICKMISS|%s|text=%@", object_getClassName(v), txt);
             }
         }
     }
@@ -345,8 +412,9 @@ static void QSNDump(void) {
 
 __attribute__((constructor)) static void QSNInit(void) {
     gLock = [NSLock new];
-    QSNLog(@"BOOT|%@|bundle=%s|mode=ui-only-no-hook", QSN_VER,
-           [[[NSBundle mainBundle] bundleIdentifier] UTF8String] ?: "-");
+    QSNLog(@"BOOT|%@|bundle=%s|mode=ui-only-no-hook|tick=%.2f|depth=%d", QSN_VER,
+           [[[NSBundle mainBundle] bundleIdentifier] UTF8String] ?: "-",
+           QSN_TICK, QSN_SCAN_DEPTH);
 
     /* 2.5s：后台 dump 方法表，给下一版定精确类名用（不改任何东西） */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QSN_DUMP_DELAY * NSEC_PER_SEC)),
