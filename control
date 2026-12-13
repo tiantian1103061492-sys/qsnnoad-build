@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.0.0
+Version: 2.1.0
 Architecture: iphoneos-arm
-Description: v2.0 loader-only blocker - string-first class filter on main thread, loader methods (preload/loadAd/startLoad) neutralized for BDASplash/ISLandAd/EVAAd/BU/ABU classes, display pipeline untouched, background diagnostics only.
+Description: v2.1 pointer-only hook - method_setImplementation on own-class loader methods only (no machine-code patching, no superclass side effects), targets BDASplash/ISLandAd/EVAAd loader entrypoints.
 Maintainer: local
 Author: local
 Section: Tweaks
