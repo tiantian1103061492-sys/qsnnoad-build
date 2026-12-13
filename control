@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.7.0
+Version: 2.8.0
 Architecture: iphoneos-arm
-Description: v2.7 speed-up instead of block: ad still plays so exposure/reward callbacks fire normally, but player is seeked to 90% (SDK completion threshold) and rate 4x, so a 30s ad ends in 2-4s. Hook starts at 8s to keep splash normal. Gate classes forced to NO.
+Description: v2.8 reflective hooks + speed-up playback. Dumps ad class method tables to syslog, then installs only encoding-verified hooks: splash config patch (no material downloaded), ad-failure reason rewritten to AD_CANCEL_USER_SKIP, rewarded video seeked to 90% at 4x with per-player mute. Gate BOOL methods forced NO. Nothing touched during first 8s.
 Maintainer: local
 Author: local
 Section: Tweaks
