@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.2.0
+Version: 2.3.0
 Architecture: iphoneos-arm
-Description: v2.2 loader+display dual break - hooks BDASplash/ISLandAd/EVAAd loader AND show/play/render methods (hide self + dismiss ad VC), plus a 0.6s main-thread view-tree sweep that removes any ad-class view. Pointer-only, no code-segment patching.
+Description: v2.3 call-original-then-skip - show/play/render call the ORIGINAL implementation and return its real value (BOOL show returns YES), then jump via the SDK's own skip selector or a 跳过/close control tap; fallback only hides views, never dismisses VCs during startup. Sweep starts at 10s.
 Maintainer: local
 Author: local
 Section: Tweaks
