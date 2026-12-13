@@ -17,7 +17,7 @@
  *      完全不碰可执行代码段 —— 正在跑的线程继续跑老代码，不会崩。
  *   2) 只用 class_copyMethodList() 取「本类自己实现」的方法；
  *      继承来的直接跳过，绝不改父类。
- *   3) 只断加载层 preload*/load*/startLoad，不碰 show/play/render/start。
+ *   3) 只断加载层（preload 系列 / load 系列 / startLoad），不碰 show/play/render/start。
  */
 
 #define QSN_LOADER_N 8
