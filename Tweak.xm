@@ -104,6 +104,7 @@ static UIWindow *QSNTopWindow(void) {
     return best;
 }
 
+static UIViewController *QSNTopVC(void) __attribute__((unused));
 static UIViewController *QSNTopVC(void) {
     UIViewController *vc = QSNTopWindow().rootViewController;
     int guard = 0;
