@@ -1,8 +1,8 @@
 Package: com.soda.music.qsnnoad
 Name: QSNNoAd for Qishui Music
-Version: 2.1.0
+Version: 2.2.0
 Architecture: iphoneos-arm
-Description: v2.1 pointer-only hook - method_setImplementation on own-class loader methods only (no machine-code patching, no superclass side effects), targets BDASplash/ISLandAd/EVAAd loader entrypoints.
+Description: v2.2 loader+display dual break - hooks BDASplash/ISLandAd/EVAAd loader AND show/play/render methods (hide self + dismiss ad VC), plus a 0.6s main-thread view-tree sweep that removes any ad-class view. Pointer-only, no code-segment patching.
 Maintainer: local
 Author: local
 Section: Tweaks
